@@ -16,7 +16,7 @@
 // ─── Config ──────────────────────────────────────────────────────────────────
 define('UPLOAD_DIR',  __DIR__ . '/tmp/');
 define('OUTPUT_DIR',  __DIR__ . '/tmp/');
-define('MAX_MB',              250);
+define('MAX_MB',              300);
 /** Web-optimized PDF only: JPEG quality 1–100 (higher = larger files). */
 define('PDF_WEB_JPEG_QUALITY', 90);
 /** Full-quality PDF when using the native GD PDF path (non–web-optimized). */
@@ -192,19 +192,16 @@ function png_to_jpeg_binary(string $pngPath, int $quality): ?string {
     $h = imagesy($im);
     $bg = imagecreatetruecolor($w, $h);
     if ($bg === false) {
-        imagedestroy($im);
         return null;
     }
     $white = imagecolorallocate($bg, 255, 255, 255);
     imagefill($bg, 0, 0, $white);
     imagealphablending($bg, true);
     imagecopy($bg, $im, 0, 0, 0, 0, $w, $h);
-    imagedestroy($im);
     $q = max(0, min(100, $quality));
     ob_start();
     imagejpeg($bg, null, $q);
     $data = ob_get_clean();
-    imagedestroy($bg);
     return ($data !== false && strlen($data) > 0) ? $data : null;
 }
 
@@ -375,24 +372,9 @@ function generate_pdf_native(array $pngs, string $outPath, bool $webOptimized = 
 
 // ─── PPTX generation ─────────────────────────────────────────────────────────
 function generate_pptx(array $pngs, string $outPath): bool {
-    $autoload = __DIR__ . '/vendor/autoload.php';
-    if (!file_exists($autoload)) {
-        return generate_pptx_manual($pngs, $outPath);
-    }
-
-    require_once $autoload;
-
-    if (!class_exists('PhpOffice\PhpPresentation\PhpPresentation')) {
-        return generate_pptx_manual($pngs, $outPath);
-    }
-
-    try {
-        use_pptx_library($pngs, $outPath);
-        return file_exists($outPath);
-    } catch (Exception $e) {
-        error_log('PhpPresentation error: ' . $e->getMessage());
-        return generate_pptx_manual($pngs, $outPath);
-    }
+    // Always use manual OOXML: PhpPresentation (and similar) emit a minimal package that
+    // fails in ProPresenter 21 (“SDK error”); manual output matches Office/Keynote shape.
+    return generate_pptx_manual($pngs, $outPath);
 }
 
 function use_pptx_library(array $pngs, string $outPath): void {
@@ -422,8 +404,8 @@ function use_pptx_library(array $pngs, string $outPath): void {
     $writer->save($outPath);
 }
 
-// Manual PPTX builder — validated against python-pptx reference output.
-// Structure proven correct: includes theme, correct rel ID ordering (layout=rId1, image=rId2).
+// Manual PPTX builder — Office-like package shape for strict consumers (e.g. ProPresenter 21 / Open XML SDK):
+// docProps, presProps/viewProps/tableStyles/commentAuthors, notes master, defaultTextStyle, sequential rIds.
 function generate_pptx_manual(array $pngs, string $outPath): bool {
     try {
         $n   = count($pngs);
@@ -434,11 +416,19 @@ function generate_pptx_manual(array $pngs, string $outPath): bool {
         $P   = 'http://schemas.openxmlformats.org/presentationml/2006/main';
         $A   = 'http://schemas.openxmlformats.org/drawingml/2006/main';
         $CT  = 'http://schemas.openxmlformats.org/package/2006/content-types';
+        $CP  = 'http://schemas.openxmlformats.org/package/2006/metadata/core-properties';
+        $DC  = 'http://purl.org/dc/elements/1.1/';
+        $DCT = 'http://purl.org/dc/terms/';
+        $XSI = 'http://www.w3.org/2001/XMLSchema-instance';
+        $EP  = 'http://schemas.openxmlformats.org/officeDocument/2006/extended-properties';
+        $VT  = 'http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes';
 
         $zip = new ZipArchive();
         if ($zip->open($outPath, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
             throw new RuntimeException("Cannot create ZIP at $outPath");
         }
+
+        $ts = gmdate('Y-m-d\TH:i:s\Z');
 
         // ── [Content_Types].xml ──────────────────────────────────────────────
         $ct = '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\'?>' . "\n"
@@ -446,9 +436,16 @@ function generate_pptx_manual(array $pngs, string $outPath): bool {
             . '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
             . '<Default Extension="xml" ContentType="application/xml"/>'
             . '<Default Extension="png" ContentType="image/png"/>'
+            . '<Override PartName="/docProps/core.xml" ContentType="application/vnd.openxmlformats-package.core-properties+xml"/>'
+            . '<Override PartName="/docProps/app.xml" ContentType="application/vnd.openxmlformats-officedocument.extended-properties+xml"/>'
             . '<Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>'
-            . '<Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>'
+            . '<Override PartName="/ppt/presProps.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presProps+xml"/>'
+            . '<Override PartName="/ppt/viewProps.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.viewProps+xml"/>'
+            . '<Override PartName="/ppt/commentAuthors.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.commentAuthors+xml"/>'
+            . '<Override PartName="/ppt/tableStyles.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.tableStyles+xml"/>'
             . '<Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>'
+            . '<Override PartName="/ppt/notesMasters/notesMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.notesMaster+xml"/>'
+            . '<Override PartName="/ppt/theme/theme1.xml" ContentType="application/vnd.openxmlformats-officedocument.theme+xml"/>'
             . '<Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>';
         for ($i = 1; $i <= $n; $i++) {
             $ct .= '<Override PartName="/ppt/slides/slide' . $i . '.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>';
@@ -460,32 +457,114 @@ function generate_pptx_manual(array $pngs, string $outPath): bool {
         $zip->addFromString('_rels/.rels',
             '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\'?>' . "\n"
             . '<Relationships xmlns="' . $PKG . '">'
-            . '<Relationship Id="rId1" Type="' . $R . '/officeDocument" Target="ppt/presentation.xml"/>'
+            . '<Relationship Id="rId1" Type="' . $PKG . '/metadata/core-properties" Target="docProps/core.xml"/>'
+            . '<Relationship Id="rId2" Type="' . $R . '/extended-properties" Target="docProps/app.xml"/>'
+            . '<Relationship Id="rId3" Type="' . $R . '/officeDocument" Target="ppt/presentation.xml"/>'
             . '</Relationships>');
 
-        // ── ppt/_rels/presentation.xml.rels ─────────────────────────────────
+        // ── docProps ─────────────────────────────────────────────────────────
+        $zip->addFromString('docProps/core.xml',
+            '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\'?>' . "\n"
+            . '<cp:coreProperties xmlns:cp="' . $CP . '" xmlns:dc="' . $DC . '" xmlns:dcterms="' . $DCT . '" xmlns:xsi="' . $XSI . '">'
+            . '<dc:title>Slides</dc:title>'
+            . '<dc:creator></dc:creator>'
+            . '<cp:lastModifiedBy></cp:lastModifiedBy>'
+            . '<cp:revision>1</cp:revision>'
+            . '<dcterms:created xsi:type="dcterms:W3CDTF">' . $ts . '</dcterms:created>'
+            . '<dcterms:modified xsi:type="dcterms:W3CDTF">' . $ts . '</dcterms:modified>'
+            . '</cp:coreProperties>');
+
+        $titlesVec = '';
+        for ($i = 1; $i <= $n; $i++) {
+            $titlesVec .= '<vt:lpstr>Slide ' . $i . '</vt:lpstr>';
+        }
+        $zip->addFromString('docProps/app.xml',
+            '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\'?>' . "\n"
+            . '<Properties xmlns="' . $EP . '" xmlns:vt="' . $VT . '">'
+            . '<Application>Microsoft PowerPoint</Application>'
+            . '<Slides>' . $n . '</Slides>'
+            . '<Notes>0</Notes>'
+            . '<HiddenSlides>0</HiddenSlides>'
+            . '<HeadingPairs><vt:vector size="4" baseType="variant">'
+            . '<vt:variant><vt:lpstr>Theme</vt:lpstr></vt:variant><vt:variant><vt:i4>1</vt:i4></vt:variant>'
+            . '<vt:variant><vt:lpstr>Slide Titles</vt:lpstr></vt:variant><vt:variant><vt:i4>' . $n . '</vt:i4></vt:variant>'
+            . '</vt:vector></HeadingPairs>'
+            . '<TitlesOfParts><vt:vector size="' . (1 + $n) . '" baseType="lpstr">'
+            . '<vt:lpstr>Office Theme</vt:lpstr>' . $titlesVec
+            . '</vt:vector></TitlesOfParts>'
+            . '</Properties>');
+
+        // ── ppt support parts (ProPresenter / Open XML SDK expect these relationships) ──
+        $zip->addFromString('ppt/presProps.xml',
+            '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\'?>' . "\n"
+            . '<p:presentationPr xmlns:p="' . $P . '"/>');
+        $zip->addFromString('ppt/viewProps.xml',
+            '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\'?>' . "\n"
+            . '<p:viewPr xmlns:p="' . $P . '" lastView="sldView"/>');
+        $zip->addFromString('ppt/commentAuthors.xml',
+            '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\'?>' . "\n"
+            . '<p:cmAuthorLst xmlns:p="' . $P . '"/>');
+        $zip->addFromString('ppt/tableStyles.xml',
+            '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\'?>' . "\n"
+            . '<a:tblStyleLst xmlns:a="' . $A . '" def="{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}"/>');
+
+        // ── ppt/notesMasters/notesMaster1.xml (+ rels → theme) ───────────────
+        $zip->addFromString('ppt/notesMasters/_rels/notesMaster1.xml.rels',
+            '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\'?>' . "\n"
+            . '<Relationships xmlns="' . $PKG . '">'
+            . '<Relationship Id="rId1" Type="' . $R . '/theme" Target="../theme/theme1.xml"/>'
+            . '</Relationships>');
+        $zip->addFromString('ppt/notesMasters/notesMaster1.xml',
+            '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\'?>' . "\n"
+            . '<p:notesMaster xmlns:a="' . $A . '" xmlns:r="' . $R . '" xmlns:p="' . $P . '">'
+            . '<p:cSld><p:bg><p:bgRef idx="1001"><a:schemeClr val="bg1"/></p:bgRef></p:bg>'
+            . '<p:spTree>'
+            . '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
+            . '<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>'
+            . '</p:spTree></p:cSld>'
+            . '<p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>'
+            . '<p:notesStyle/>'
+            . '</p:notesMaster>');
+
+        // presentation.xml.rels: rId1–4 support, rId5 master, rId6 theme, rId7 notesMaster, rId8+ slides
         $prRels = '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\'?>' . "\n"
                 . '<Relationships xmlns="' . $PKG . '">'
-                . '<Relationship Id="rId1" Type="' . $R . '/slideMaster" Target="slideMasters/slideMaster1.xml"/>'
-                . '<Relationship Id="rId2" Type="' . $R . '/theme" Target="theme/theme1.xml"/>';
+                . '<Relationship Id="rId1" Type="' . $R . '/presProps" Target="presProps.xml"/>'
+                . '<Relationship Id="rId2" Type="' . $R . '/viewProps" Target="viewProps.xml"/>'
+                . '<Relationship Id="rId3" Type="' . $R . '/commentAuthors" Target="commentAuthors.xml"/>'
+                . '<Relationship Id="rId4" Type="' . $R . '/tableStyles" Target="tableStyles.xml"/>'
+                . '<Relationship Id="rId5" Type="' . $R . '/slideMaster" Target="slideMasters/slideMaster1.xml"/>'
+                . '<Relationship Id="rId6" Type="' . $R . '/theme" Target="theme/theme1.xml"/>'
+                . '<Relationship Id="rId7" Type="' . $R . '/notesMaster" Target="notesMasters/notesMaster1.xml"/>';
         for ($i = 1; $i <= $n; $i++) {
-            $prRels .= '<Relationship Id="rSlide' . $i . '" Type="' . $R . '/slide" Target="slides/slide' . $i . '.xml"/>';
+            $prRels .= '<Relationship Id="rId' . (7 + $i) . '" Type="' . $R . '/slide" Target="slides/slide' . $i . '.xml"/>';
         }
         $prRels .= '</Relationships>';
         $zip->addFromString('ppt/_rels/presentation.xml.rels', $prRels);
 
+        // Minimal default text style (presentation-level) — many SDK paths require this element.
+        $defTxt = '<p:defaultTextStyle>'
+            . '<a:defPPr marL="0" marR="0" indent="0" algn="l" defTabSz="914400" rtl="0" fontAlgn="auto" latinLnBrk="1" hangingPunct="0">'
+            . '<a:lnSpc><a:spcPct val="100000"/></a:lnSpc><a:spcBef><a:spcPts val="0"/></a:spcBef><a:spcAft><a:spcPts val="0"/></a:spcAft>'
+            . '<a:buClrTx/><a:buSzTx/><a:buFontTx/><a:buNone/><a:tabLst/>'
+            . '<a:defRPr b="0" baseline="0" cap="none" i="0" spc="0" strike="noStrike" sz="1800" u="none">'
+            . '<a:solidFill><a:srgbClr val="000000"/></a:solidFill></a:defRPr>'
+            . '</a:defPPr></p:defaultTextStyle>';
+
         // ── ppt/presentation.xml ─────────────────────────────────────────────
         $sldIds = '';
         for ($i = 1; $i <= $n; $i++) {
-            $sldIds .= '<p:sldId id="' . (256 + $i) . '" r:id="rSlide' . $i . '"/>';
+            $sldIds .= '<p:sldId id="' . (255 + $i) . '" r:id="rId' . (7 + $i) . '"/>';
         }
         $zip->addFromString('ppt/presentation.xml',
             '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\'?>' . "\n"
-            . '<p:presentation xmlns:a="' . $A . '" xmlns:r="' . $R . '" xmlns:p="' . $P . '" saveSubsetFonts="1">'
-            . '<p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId1"/></p:sldMasterIdLst>'
+            . '<p:presentation xmlns:a="' . $A . '" xmlns:r="' . $R . '" xmlns:p="' . $P . '">'
+            . '<p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId5"/></p:sldMasterIdLst>'
+            . '<p:notesMasterIdLst><p:notesMasterId r:id="rId7"/></p:notesMasterIdLst>'
             . '<p:sldIdLst>' . $sldIds . '</p:sldIdLst>'
-            . '<p:sldSz cx="' . $cx . '" cy="' . $cy . '" type="custom"/>'
+            . '<p:sldSz cx="' . $cx . '" cy="' . $cy . '"/>'
             . '<p:notesSz cx="6858000" cy="9144000"/>'
+            . $defTxt
             . '</p:presentation>');
 
         // ── ppt/theme/theme1.xml (minimal but required) ──────────────────────
@@ -568,7 +647,7 @@ function generate_pptx_manual(array $pngs, string $outPath): bool {
             . '</p:spTree></p:cSld>'
             . '<p:clrMap bg1="lt1" tx1="dk1" bg2="lt2" tx2="dk2" accent1="accent1" accent2="accent2" accent3="accent3" accent4="accent4" accent5="accent5" accent6="accent6" hlink="hlink" folHlink="folHlink"/>'
             . '<p:sldLayoutIdLst><p:sldLayoutId id="2147483649" r:id="rId1"/></p:sldLayoutIdLst>'
-            . '<p:txStyles><p:titleStyle><a:lstStyle/></p:titleStyle><p:bodyStyle><a:lstStyle/></p:bodyStyle><p:otherStyle><a:lstStyle/></p:otherStyle></p:txStyles>'
+            . '<p:txStyles><p:titleStyle/><p:bodyStyle/><p:otherStyle/></p:txStyles>'
             . '</p:sldMaster>');
 
         // ── Slide layout (blank) ─────────────────────────────────────────────
@@ -612,7 +691,7 @@ function generate_pptx_manual(array $pngs, string $outPath): bool {
                 . '<p:sld xmlns:a="' . $A . '" xmlns:r="' . $R . '" xmlns:p="' . $P . '">'
                 . '<p:cSld><p:spTree>'
                 . '<p:nvGrpSpPr><p:cNvPr id="1" name=""/><p:cNvGrpSpPr/><p:nvPr/></p:nvGrpSpPr>'
-                . '<p:grpSpPr/>'
+                . '<p:grpSpPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="0" cy="0"/><a:chOff x="0" y="0"/><a:chExt cx="0" cy="0"/></a:xfrm></p:grpSpPr>'
                 . '<p:pic>'
                 . '<p:nvPicPr>'
                 . '<p:cNvPr id="2" name="Picture ' . $sn . '"/>'
@@ -620,7 +699,7 @@ function generate_pptx_manual(array $pngs, string $outPath): bool {
                 . '<p:nvPr/>'
                 . '</p:nvPicPr>'
                 . '<p:blipFill>'
-                . '<a:blip r:embed="rId2"/>'
+                . '<a:blip r:embed="rId2"><a:extLst/></a:blip>'
                 . '<a:stretch><a:fillRect/></a:stretch>'
                 . '</p:blipFill>'
                 . '<p:spPr>'
@@ -1234,6 +1313,8 @@ function serve_ui(): void {
 <script>
 let selectedFile = null;
 
+const MAX_MB = ' . MAX_MB . ';
+
 const dropZone     = document.getElementById("dropZone");
 const fileInput    = document.getElementById("fileInput");
 const fileSelected = document.getElementById("fileSelected");
@@ -1274,6 +1355,13 @@ function handleFile(file) {
   if (!file) return;
   if (!file.name.toLowerCase().endsWith(".zip")) {
     showError("Please select a .zip file.");
+    return;
+  }
+  if (file.size > MAX_MB * 1024 * 1024) {
+    selectedFile = null;
+    fileSelected.classList.remove("show");
+    updateConvertEnabled();
+    showError("That ZIP is " + formatBytes(file.size) + " \u2014 over the " + MAX_MB + " MB limit. Try a smaller file.");
     return;
   }
   selectedFile = file;
@@ -1342,6 +1430,10 @@ function startConvert() {
 
   xhr.onload = function() {
     clearInterval(fakeTimer);
+    if (xhr.status === 413) {
+      showError("The upload was rejected as too large by the server (PHP post_max_size). Try a smaller ZIP \u2014 or, if you run this locally, raise post_max_size and upload_max_filesize in php.ini.");
+      return;
+    }
     if (xhr.status !== 200) { showError("Server error: " + xhr.status); return; }
     try {
       const data = JSON.parse(xhr.responseText);
