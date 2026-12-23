@@ -145,6 +145,7 @@ if ($action === 'convert') {
 function handle_convert(): void {
     // Warnings must never corrupt the JSON body; details go to the error log.
     @ini_set('display_errors', '0');
+    @set_time_limit(300); // large decks can exceed the shared-host default; hosts may ignore this
     header('Content-Type: application/json');
   try {
 
@@ -437,6 +438,7 @@ function generate_pdf_imagick(array $pngs, string $outPath, bool $webOptimized =
             }
             $page->setImageFormat('pdf');
             $im->addImage($page);
+            $page->clear(); // release this page's memory as soon as it's added
         }
         $im->setFormat('pdf');
         $written = $im->writeImages($outPath, true);
@@ -449,91 +451,98 @@ function generate_pdf_imagick(array $pngs, string $outPath, bool $webOptimized =
     }
 }
 
-// Pure PHP fallback using fpdf-style raw PDF construction
+// Pure PHP fallback using fpdf-style raw PDF construction.
+// Streams objects to disk as they are built (object IDs are predictable:
+// 1 = catalog, 2 = pages, then image/resources/content/page per slide),
+// so large decks don't need the whole document held in memory.
+// Page width is 720pt (254mm) to match the TCPDF path's physical size.
 function generate_pdf_native(array $pngs, string $outPath, bool $webOptimized = false): bool {
-    // Minimal PDF using GD + raw PDF construction
-    // This basic version embeds each PNG as a page using raw PDF spec
+    $fh = null;
+    $offset = 0;
     try {
-        $objects = [];
+        $n = count($pngs);
+        $catalogId = 1;
+        $pagesId = 2;
         $pageIds = [];
-        $objNum  = 0;
+        for ($i = 0; $i < $n; $i++) $pageIds[] = 3 + $i * 4 + 3;
 
-        $addObj = function(string $content) use (&$objects, &$objNum): int {
-            $objNum++;
-            $objects[$objNum] = $content;
-            return $objNum;
+        $fh = @fopen($outPath, 'wb');
+        if ($fh === false) return false;
+        $write = function (string $data) use ($fh, &$offset): void {
+            if (@fwrite($fh, $data) !== strlen($data)) {
+                throw new RuntimeException('Failed writing PDF output');
+            }
+            $offset += strlen($data);
         };
-
-        // Catalog & pages placeholder (will fill page IDs later)
-        $catalogId = $addObj(''); // placeholder
-        $pagesId   = $addObj(''); // placeholder
-
-        // DPI for PDF: use 96dpi → 1px = 1/96 inch = 72/96 pt
-        $dpi = 96;
-        $pxToPt = 72 / $dpi;
+        $offsets = [];
 
         $jpegQ = $webOptimized ? PDF_WEB_JPEG_QUALITY : PDF_JPEG_QUALITY_HIGH;
 
-        foreach ($pngs as $png) {
+        $write("%PDF-1.4\n");
+        $offsets[$catalogId] = $offset;
+        $write("$catalogId 0 obj\n<</Type /Catalog /Pages $pagesId 0 R>>\nendobj\n");
+        $kidsStr = implode(' 0 R ', $pageIds) . ' 0 R';
+        $offsets[$pagesId] = $offset;
+        $write("$pagesId 0 obj\n<</Type /Pages /Kids [$kidsStr] /Count $n>>\nendobj\n");
+
+        foreach ($pngs as $idx => $png) {
             $info = @getimagesize($png);
             if ($info === false || $info[0] <= 0 || $info[1] <= 0) {
-                error_log('Native PDF: invalid image dimensions for ' . $png);
-                return false;
+                throw new RuntimeException('Invalid image dimensions for ' . $png);
             }
             [$imgW, $imgH] = $info;
 
-            $ptW = round($imgW * $pxToPt, 2);
-            $ptH = round($imgH * $pxToPt, 2);
+            $ptW = 720.0; // 254mm at 72pt/inch, same as the TCPDF path
+            $ptH = round(720 * $imgH / $imgW, 2);
+            $ptWStr = rtrim(rtrim(number_format($ptW, 2, '.', ''), '0'), '.');
+            $ptHStr = rtrim(rtrim(number_format($ptH, 2, '.', ''), '0'), '.');
 
             $jpgData = png_to_jpeg_binary($png, $jpegQ);
             if ($jpgData === null) {
-                return false;
+                throw new RuntimeException('Failed to encode image: ' . $png);
             }
 
-            $imgId = $addObj("<</Type /XObject /Subtype /Image /Width $imgW /Height $imgH "
+            $imgId     = 3 + $idx * 4;
+            $resId     = $imgId + 1;
+            $contentId = $imgId + 2;
+            $pageId    = $imgId + 3;
+
+            $offsets[$imgId] = $offset;
+            $write("$imgId 0 obj\n<</Type /XObject /Subtype /Image /Width $imgW /Height $imgH "
                 . "/ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode "
-                . "/Length " . strlen($jpgData) . ">>\nstream\n" . $jpgData . "\nendstream");
-
-            $resId      = $addObj("<</ProcSet [/PDF /ImageC] /XObject <</Img $imgId 0 R>>>>");
-            $contentStr = "q $ptW 0 0 $ptH 0 0 cm /Img Do Q";
-            $contentId  = $addObj("<</Length " . strlen($contentStr) . ">>\nstream\n$contentStr\nendstream");
-            $pageId     = $addObj("<</Type /Page /Parent $pagesId 0 R "
-                . "/MediaBox [0 0 $ptW $ptH] "
+                . "/Length " . strlen($jpgData) . ">>\nstream\n" . $jpgData . "\nendstream\nendobj\n");
+            $offsets[$resId] = $offset;
+            $write("$resId 0 obj\n<</ProcSet [/PDF /ImageC] /XObject <</Img $imgId 0 R>>>>\nendobj\n");
+            $contentStr = "q $ptWStr 0 0 $ptHStr 0 0 cm /Img Do Q";
+            $offsets[$contentId] = $offset;
+            $write("$contentId 0 obj\n<</Length " . strlen($contentStr) . ">>\nstream\n$contentStr\nendstream\nendobj\n");
+            $offsets[$pageId] = $offset;
+            $write("$pageId 0 obj\n<</Type /Page /Parent $pagesId 0 R "
+                . "/MediaBox [0 0 $ptWStr $ptHStr] "
                 . "/Resources $resId 0 R "
-                . "/Contents $contentId 0 R>>");
-            $pageIds[] = $pageId;
+                . "/Contents $contentId 0 R>>\nendobj\n");
         }
 
-        // Fill pages object
-        $kidsStr = implode(' 0 R ', $pageIds) . ' 0 R';
-        $objects[$pagesId]  = "<</Type /Pages /Kids [$kidsStr] /Count " . count($pageIds) . ">>";
-        $objects[$catalogId] = "<</Type /Catalog /Pages $pagesId 0 R>>";
-
-        // Build PDF binary
-        $body    = "%PDF-1.4\n";
-        $offsets = [];
-        foreach ($objects as $id => $content) {
-            $offsets[$id] = strlen($body);
-            $body .= "$id 0 obj\n$content\nendobj\n";
+        $xrefOffset = $offset;
+        $count = 2 + $n * 4 + 1;
+        $xref = "xref\n0 $count\n0000000000 65535 f \n";
+        for ($id = 1; $id < $count; $id++) {
+            $xref .= str_pad((string) ($offsets[$id] ?? 0), 10, '0', STR_PAD_LEFT) . " 00000 n \n";
         }
+        $xref .= "trailer\n<</Size $count /Root $catalogId 0 R>>\nstartxref\n$xrefOffset\n%%EOF";
+        $write($xref);
 
-        $xrefOffset = strlen($body);
-        $count      = count($objects) + 1;
-        $body .= "xref\n0 $count\n";
-        $body .= "0000000000 65535 f \n";
-        foreach ($offsets as $offset) {
-            $body .= str_pad($offset, 10, '0', STR_PAD_LEFT) . " 00000 n \n";
-        }
-        $body .= "trailer\n<</Size $count /Root $catalogId 0 R>>\n";
-        $body .= "startxref\n$xrefOffset\n%%EOF";
-
-        if (@file_put_contents($outPath, $body) !== strlen($body)) {
+        $closed = @fclose($fh);
+        $fh = null;
+        if (!$closed) {
             @unlink($outPath);
             return false;
         }
-        return is_file($outPath) && filesize($outPath) === strlen($body);
+        return is_file($outPath) && filesize($outPath) === $offset;
     } catch (Throwable $e) {
         error_log('Native PDF error: ' . $e->getMessage());
+        if (is_resource($fh)) @fclose($fh);
+        @unlink($outPath);
         return false;
     }
 }
@@ -853,6 +862,18 @@ function generate_pptx_manual(array $pngs, string $outPath): bool {
             }
             $add('ppt/media/' . $img, $imgBytes);
 
+            // Fit the image inside the slide preserving aspect ratio, centred
+            // (letterbox/pillarbox) instead of stretching it to the slide size.
+            $info = @getimagesize($png);
+            if ($info === false || $info[0] <= 0 || $info[1] <= 0) {
+                throw new RuntimeException("Invalid image dimensions: $png");
+            }
+            $scale = min($cx / $info[0], $cy / $info[1]);
+            $picCx = (int) round($info[0] * $scale);
+            $picCy = (int) round($info[1] * $scale);
+            $picX  = (int) round(($cx - $picCx) / 2);
+            $picY  = (int) round(($cy - $picCy) / 2);
+
             // CRITICAL: layout rel is rId1, image rel is rId2 — blip embed must say rId2
             $add('ppt/slides/_rels/slide' . $sn . '.xml.rels',
                 '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\'?>' . "\n"
@@ -878,7 +899,7 @@ function generate_pptx_manual(array $pngs, string $outPath): bool {
                 . '<a:stretch><a:fillRect/></a:stretch>'
                 . '</p:blipFill>'
                 . '<p:spPr>'
-                . '<a:xfrm><a:off x="0" y="0"/><a:ext cx="' . $cx . '" cy="' . $cy . '"/></a:xfrm>'
+                . '<a:xfrm><a:off x="' . $picX . '" y="' . $picY . '"/><a:ext cx="' . $picCx . '" cy="' . $picCy . '"/></a:xfrm>'
                 . '<a:prstGeom prst="rect"><a:avLst/></a:prstGeom>'
                 . '</p:spPr>'
                 . '</p:pic>'
