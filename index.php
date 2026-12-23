@@ -49,7 +49,8 @@ function cleanup(string $dir): void {
 }
 
 function natural_sort_pngs(array $files): array {
-    usort($files, fn($a, $b) => strnatcasecmp(basename($a), basename($b)));
+    // Tiebreak on full path so equal basenames in different folders have a stable order.
+    usort($files, fn($a, $b) => strnatcasecmp(basename($a), basename($b)) ?: strcmp($a, $b));
     return $files;
 }
 
@@ -290,7 +291,12 @@ function handle_convert(): void {
     // Keep spaces and common punctuation; only strip chars unsafe in filenames/HTTP headers.
     $rawName  = pathinfo($file['name'], PATHINFO_FILENAME);
     $baseName = preg_replace('#[/\\:*?"<>|]#', '', $rawName);
-    $baseName = trim($baseName) ?: 'slides';
+    $baseName = preg_replace('/[\x00-\x1F\x7F]/', '', (string) $baseName);
+    $baseName = trim(trim($baseName, '. '));
+    if (function_exists('mb_strlen') && mb_strlen($baseName) > 100) {
+        $baseName = trim(mb_substr($baseName, 0, 100), '. ');
+    }
+    if ($baseName === '') $baseName = 'slides'; // note: "0" is a valid name, not empty
 
     $wantPdf  = isset($_POST['out_pdf']) && $_POST['out_pdf'] === '1';
     $wantPptx = isset($_POST['out_pptx']) && $_POST['out_pptx'] === '1';
@@ -952,17 +958,31 @@ function handle_download(): void {
     @touch(dirname($path));
 
     $ext      = $m[2];
-    // Use &name= param if provided, otherwise derive from file path
+    // Use &name= param if provided, otherwise derive from file path.
+    // Sanitise hard: strip path separators, quotes and control bytes so the
+    // value is safe inside the quoted filename="" header parameter.
     $filename = isset($_GET['name']) ? basename(rawurldecode($_GET['name'])) : $m[1];
+    $filename = str_replace('\\', '', $filename);
+    $filename = preg_replace('/[\x00-\x1F\x7F"]/', '', $filename);
+    $filename = trim($filename, '. ');
+    if (function_exists('mb_strlen') && mb_strlen($filename) > 150) {
+        $filename = mb_substr($filename, 0, 150);
+    }
     // Ensure extension is correct regardless of name param
-    $filename = preg_replace('/\.' . preg_quote($ext, '/') . '$/i', '', $filename) . '.' . $ext;
+    $baseFilename = preg_replace('/\.' . preg_quote($ext, '/') . '$/i', '', $filename);
+    $baseFilename = trim((string) $baseFilename, '. ');
+    if ($baseFilename === '') $baseFilename = 'slides';
+    $filename = $baseFilename . '.' . $ext;
     $mime     = $ext === 'pdf'
         ? 'application/pdf'
         : 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
     header('Content-Type: ' . $mime);
-    // RFC 5987 encoding handles spaces and special chars safely across all browsers
+    header('X-Content-Type-Options: nosniff');
+    // RFC 5987 encoding handles spaces and special chars safely across all browsers.
+    // filename="" gets an ASCII-only fallback; filename* carries the full name.
     $encodedName = rawurlencode($filename);
-    header('Content-Disposition: attachment; filename="' . $filename . '"; filename*=UTF-8\'\'' . $encodedName);
+    $asciiName = preg_replace('/[^\x20-\x7E]/', '_', $filename);
+    header('Content-Disposition: attachment; filename="' . $asciiName . '"; filename*=UTF-8\'\'' . $encodedName);
     header('Content-Length: ' . filesize($path));
     header('Cache-Control: no-cache');
     readfile($path);
@@ -1046,7 +1066,8 @@ function get_theme_vars(string $theme): array {
 }
 
 function serve_ui(): void {
-    // Optional: composer require tecnickcom/tcpdf phpoffice/phppresentation for higher-quality output
+    header('X-Content-Type-Options: nosniff');
+    // Optional: composer require tecnickcom/tcpdf for higher-quality PDF output
     $t = get_theme_vars(UI_THEME);
 
     $is_light     = (UI_THEME !== 'dark-moody');
@@ -1643,17 +1664,18 @@ function startConvert() {
 
   xhr.onload = function() {
     clearInterval(fakeTimer);
+    // Parse first: json_error() sends the human-readable message as the
+    // body of 4xx/5xx responses, so show it regardless of status code.
+    let data = null;
+    try { data = JSON.parse(xhr.responseText); } catch(e) { /* non-JSON body */ }
+    if (data && data.error) { showError(data.error); return; }
     if (xhr.status === 413) {
       showError("The upload was rejected as too large by the server (PHP post_max_size). Try a smaller ZIP \u2014 or, if you run this locally, raise post_max_size and upload_max_filesize in php.ini.");
       return;
     }
-    if (xhr.status !== 200) { showError("Server error: " + xhr.status); return; }
-    try {
-      const data = JSON.parse(xhr.responseText);
-      if (data.error) { showError(data.error); return; }
-      setProgress(100, "Done!");
-      setTimeout(() => { progressWrap.classList.remove("show"); showResults(data); }, 500);
-    } catch(e) { showError("Unexpected server response."); }
+    if (xhr.status !== 200 || !data) { showError("Server error: " + xhr.status); return; }
+    setProgress(100, "Done!");
+    setTimeout(() => { progressWrap.classList.remove("show"); showResults(data); }, 500);
   };
 
   xhr.onerror = () => { clearInterval(fakeTimer); showError("Network error. Please try again."); };
