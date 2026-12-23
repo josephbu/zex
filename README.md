@@ -101,9 +101,11 @@ define('COPYRIGHT_HOLDER', 'JB');       // footer “All rights reserved” name
 
 | Value | Description |
 | --- | --- |
-| `light-breezy` | Soft blue-white gradient, sky blue accent, Playfair Display heading |
-| `business-clean` | Off-white, near-black accent, Fraunces heading |
-| `dark-moody` | Dark surface, purple/violet accent, Instrument Serif heading |
+| `light-breezy` | Soft blue-white gradient, sky blue accent |
+| `business-clean` | Off-white, near-black accent |
+| `dark-moody` | Dark surface, purple/violet accent |
+
+All themes use system font stacks (Georgia/serif headings) — the UI makes no external requests.
 
 ### Slide size (PPTX)
 

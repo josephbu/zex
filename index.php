@@ -955,9 +955,8 @@ function handle_download(): void {
 function get_theme_vars(string $theme): array {
     $themes = [
         'light-breezy' => [
-            'font_url'    => 'https://fonts.googleapis.com/css2?family=Nunito:wght@300;400;600;700&family=Playfair+Display:ital@0;1&display=swap',
-            'title_font'  => "'Playfair Display', Georgia, serif",
-            'body_font'   => "'Nunito', sans-serif",
+            'title_font'  => "Georgia, 'Times New Roman', serif",
+            'body_font'   => "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif",
             'bg'          => '#f0f4f8',
             'surface'     => '#ffffff',
             'border'      => '#d1dbe8',
@@ -978,9 +977,8 @@ function get_theme_vars(string $theme): array {
             'title_grad'  => 'linear-gradient(135deg, #1a2b3c 0%, #3b9eff 100%)',
         ],
         'business-clean' => [
-            'font_url'    => 'https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600&family=Fraunces:ital,wght@0,400;1,400&display=swap',
-            'title_font'  => "'Fraunces', Georgia, serif",
-            'body_font'   => "'Inter', sans-serif",
+            'title_font'  => "Georgia, 'Times New Roman', serif",
+            'body_font'   => "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif",
             'bg'          => '#f7f7f5',
             'surface'     => '#ffffff',
             'border'      => '#e0ddd8',
@@ -1001,9 +999,8 @@ function get_theme_vars(string $theme): array {
             'title_grad'  => 'none',
         ],
         'dark-moody' => [
-            'font_url'    => 'https://fonts.googleapis.com/css2?family=Instrument+Serif:ital@0;1&family=DM+Sans:wght@300;400;500;600&display=swap',
-            'title_font'  => "'Instrument Serif', Georgia, serif",
-            'body_font'   => "'DM Sans', sans-serif",
+            'title_font'  => "Georgia, 'Times New Roman', serif",
+            'body_font'   => "system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif",
             'bg'          => '#0f0f11',
             'surface'     => '#1a1a1e',
             'border'      => '#2e2e35',
@@ -1046,9 +1043,6 @@ function serve_ui(): void {
     echo '<meta charset="UTF-8">' . "\n";
     echo '<meta name="viewport" content="width=device-width, initial-scale=1.0">' . "\n";
     echo '<title>ZEX &ndash; Zip Export EXpress</title>' . "\n";
-    echo '<link rel="preconnect" href="https://fonts.googleapis.com">' . "\n";
-    echo '<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>' . "\n";
-    echo '<link href="' . htmlspecialchars($t['font_url']) . '" rel="stylesheet">' . "\n";
     echo '<style>' . "\n";
     echo '  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }' . "\n";
     echo '
