@@ -105,20 +105,27 @@ function json_error(string $msg, int $code = 400): void {
 // ─── Cleanup ─────────────────────────────────────────────────────────────────
 // Run on every request (lightweight — scans tmp/ for old session dirs).
 // Deletes session folders older than this many seconds so tmp/ never accumulates.
-function cleanup_old_sessions(int $maxAgeSeconds = 300): void {
+function cleanup_old_sessions(int $maxAgeSeconds = 3600): void {
     $base = UPLOAD_DIR;
     if (!is_dir($base)) return;
-    foreach (glob($base . '*', GLOB_ONLYDIR) as $dir) {
-        if ((time() - filemtime($dir)) < $maxAgeSeconds) continue;
-        // Delete all files inside, then the dir itself
-        $rii = new RecursiveIteratorIterator(
-            new RecursiveDirectoryIterator($dir, RecursiveDirectoryIterator::SKIP_DOTS),
-            RecursiveIteratorIterator::CHILD_FIRST
-        );
-        foreach ($rii as $f) {
-            $f->isDir() ? rmdir($f->getPathname()) : unlink($f->getPathname());
+    foreach (glob($base . '*', GLOB_ONLYDIR) ?: [] as $dir) {
+        if (!is_dir($dir)) continue; // raced with another request's cleanup
+        // Age by the newest file inside, not the directory mtime (reads don't
+        // update it), so results aren't deleted while the user downloads.
+        $newest = @filemtime($dir) ?: 0;
+        try {
+            $rii = new RecursiveIteratorIterator(
+                new RecursiveDirectoryIterator($dir, RecursiveDirectoryIterator::SKIP_DOTS)
+            );
+            foreach ($rii as $f) {
+                $mtime = @$f->getMTime();
+                if ($mtime !== false && $mtime > $newest) $newest = $mtime;
+            }
+        } catch (Throwable $e) {
+            continue; // directory vanished mid-scan; a later request will retry
         }
-        @rmdir($dir);
+        if ((time() - $newest) < $maxAgeSeconds) continue;
+        remove_dir_recursive($dir);
     }
 }
 cleanup_old_sessions();
@@ -136,7 +143,10 @@ if ($action === 'convert') {
 
 // ─── Convert handler ─────────────────────────────────────────────────────────
 function handle_convert(): void {
+    // Warnings must never corrupt the JSON body; details go to the error log.
+    @ini_set('display_errors', '0');
     header('Content-Type: application/json');
+  try {
 
     if (!isset($_FILES['zipfile'])) {
         json_error('No file uploaded.');
@@ -284,7 +294,7 @@ function handle_convert(): void {
     $wantPdf  = isset($_POST['out_pdf']) && $_POST['out_pdf'] === '1';
     $wantPptx = isset($_POST['out_pptx']) && $_POST['out_pptx'] === '1';
     if (!$wantPdf && !$wantPptx) {
-        json_error('Select at least one output format (PDF or PowerPoint).');
+        $fail('Select at least one output format (PDF or PowerPoint).');
     }
 
     $pdfWeb = $wantPdf && isset($_POST['pdf_web']) && $_POST['pdf_web'] === '1';
@@ -307,11 +317,18 @@ function handle_convert(): void {
     }
 
     if (empty($results)) {
-        json_error('File generation failed. Check server logs.', 500);
+        $fail('File generation failed. Check server logs.', 500);
     }
 
     $results['slideCount'] = count($pngs);
     echo json_encode($results);
+  } catch (Throwable $e) {
+    error_log('ZEX convert failed: ' . $e->getMessage());
+    if (isset($workDir) && is_string($workDir)) {
+        remove_dir_recursive($workDir);
+    }
+    json_error('Conversion failed. Please try again.', 500);
+  }
 }
 
 /** Encode PNG as JPEG in memory (same pixel dimensions). Flattens transparency onto white. */
@@ -335,8 +352,9 @@ function png_to_jpeg_binary(string $pngPath, int $quality): ?string {
     imagecopy($bg, $im, 0, 0, 0, 0, $w, $h);
     $q = max(0, min(100, $quality));
     ob_start();
-    imagejpeg($bg, null, $q);
+    $ok = imagejpeg($bg, null, $q);
     $data = ob_get_clean();
+    if ($ok === false) return null;
     return ($data !== false && strlen($data) > 0) ? $data : null;
 }
 
@@ -352,15 +370,18 @@ function generate_pdf(array $pngs, string $outPath, bool $webOptimized = false):
         return generate_pdf_native($pngs, $outPath, $webOptimized);
     }
 
-    require_once $autoload;
-
-    if (!class_exists('TCPDF')) {
-        return generate_pdf_native($pngs, $outPath, $webOptimized);
-    }
-
     try {
-        // Get dimensions from first image
-        [$w, $h] = getimagesize($pngs[0]) ?: [SLIDE_W_PX, SLIDE_H_PX];
+        require_once $autoload;
+
+        if (!class_exists('TCPDF')) {
+            return generate_pdf_native($pngs, $outPath, $webOptimized);
+        }
+
+        // Get dimensions from first image (validated: getimagesize can return false)
+        $info = @getimagesize($pngs[0]);
+        [$w, $h] = ($info !== false && $info[0] > 0 && $info[1] > 0)
+            ? [$info[0], $info[1]]
+            : [SLIDE_W_PX, SLIDE_H_PX];
         $ratio    = $w / $h;
 
         // Use mm units. Standard widescreen: 254mm × 142.875mm
@@ -391,8 +412,10 @@ function generate_pdf(array $pngs, string $outPath, bool $webOptimized = false):
         }
 
         $pdf->Output($outPath, 'F');
-        return file_exists($outPath);
-    } catch (Exception $e) {
+        $ok = is_file($outPath) && filesize($outPath) > 0;
+        if (!$ok) @unlink($outPath);
+        return $ok;
+    } catch (Throwable $e) {
         error_log('TCPDF error: ' . $e->getMessage());
         return false;
     }
@@ -416,9 +439,11 @@ function generate_pdf_imagick(array $pngs, string $outPath, bool $webOptimized =
             $im->addImage($page);
         }
         $im->setFormat('pdf');
-        $im->writeImages($outPath, true);
-        return file_exists($outPath);
-    } catch (Exception $e) {
+        $written = $im->writeImages($outPath, true);
+        $ok = $written !== false && is_file($outPath) && filesize($outPath) > 0;
+        if (!$ok) @unlink($outPath);
+        return $ok;
+    } catch (Throwable $e) {
         error_log('Imagick error: ' . $e->getMessage());
         return false;
     }
@@ -450,7 +475,12 @@ function generate_pdf_native(array $pngs, string $outPath, bool $webOptimized = 
         $jpegQ = $webOptimized ? PDF_WEB_JPEG_QUALITY : PDF_JPEG_QUALITY_HIGH;
 
         foreach ($pngs as $png) {
-            [$imgW, $imgH] = getimagesize($png);
+            $info = @getimagesize($png);
+            if ($info === false || $info[0] <= 0 || $info[1] <= 0) {
+                error_log('Native PDF: invalid image dimensions for ' . $png);
+                return false;
+            }
+            [$imgW, $imgH] = $info;
 
             $ptW = round($imgW * $pxToPt, 2);
             $ptH = round($imgH * $pxToPt, 2);
@@ -497,9 +527,12 @@ function generate_pdf_native(array $pngs, string $outPath, bool $webOptimized = 
         $body .= "trailer\n<</Size $count /Root $catalogId 0 R>>\n";
         $body .= "startxref\n$xrefOffset\n%%EOF";
 
-        file_put_contents($outPath, $body);
-        return file_exists($outPath);
-    } catch (Exception $e) {
+        if (@file_put_contents($outPath, $body) !== strlen($body)) {
+            @unlink($outPath);
+            return false;
+        }
+        return is_file($outPath) && filesize($outPath) === strlen($body);
+    } catch (Throwable $e) {
         error_log('Native PDF error: ' . $e->getMessage());
         return false;
     }
@@ -562,6 +595,13 @@ function generate_pptx_manual(array $pngs, string $outPath): bool {
         if ($zip->open($outPath, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
             throw new RuntimeException("Cannot create ZIP at $outPath");
         }
+        // Every part write is checked: a failed addFromString must not
+        // silently produce a truncated/corrupt PPTX reported as success.
+        $add = function (string $name, string $data) use ($zip): void {
+            if ($zip->addFromString($name, $data) === false) {
+                throw new RuntimeException("Cannot add part: $name");
+            }
+        };
 
         $ts = gmdate('Y-m-d\TH:i:s\Z');
 
@@ -586,10 +626,10 @@ function generate_pptx_manual(array $pngs, string $outPath): bool {
             $ct .= '<Override PartName="/ppt/slides/slide' . $i . '.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>';
         }
         $ct .= '</Types>';
-        $zip->addFromString('[Content_Types].xml', $ct);
+        $add('[Content_Types].xml', $ct);
 
         // ── _rels/.rels ──────────────────────────────────────────────────────
-        $zip->addFromString('_rels/.rels',
+        $add('_rels/.rels',
             '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\'?>' . "\n"
             . '<Relationships xmlns="' . $PKG . '">'
             . '<Relationship Id="rId1" Type="' . $PKG . '/metadata/core-properties" Target="docProps/core.xml"/>'
@@ -598,7 +638,7 @@ function generate_pptx_manual(array $pngs, string $outPath): bool {
             . '</Relationships>');
 
         // ── docProps ─────────────────────────────────────────────────────────
-        $zip->addFromString('docProps/core.xml',
+        $add('docProps/core.xml',
             '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\'?>' . "\n"
             . '<cp:coreProperties xmlns:cp="' . $CP . '" xmlns:dc="' . $DC . '" xmlns:dcterms="' . $DCT . '" xmlns:xsi="' . $XSI . '">'
             . '<dc:title>Slides</dc:title>'
@@ -613,7 +653,7 @@ function generate_pptx_manual(array $pngs, string $outPath): bool {
         for ($i = 1; $i <= $n; $i++) {
             $titlesVec .= '<vt:lpstr>Slide ' . $i . '</vt:lpstr>';
         }
-        $zip->addFromString('docProps/app.xml',
+        $add('docProps/app.xml',
             '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\'?>' . "\n"
             . '<Properties xmlns="' . $EP . '" xmlns:vt="' . $VT . '">'
             . '<Application>Microsoft PowerPoint</Application>'
@@ -630,26 +670,26 @@ function generate_pptx_manual(array $pngs, string $outPath): bool {
             . '</Properties>');
 
         // ── ppt support parts (ProPresenter / Open XML SDK expect these relationships) ──
-        $zip->addFromString('ppt/presProps.xml',
+        $add('ppt/presProps.xml',
             '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\'?>' . "\n"
             . '<p:presentationPr xmlns:p="' . $P . '"/>');
-        $zip->addFromString('ppt/viewProps.xml',
+        $add('ppt/viewProps.xml',
             '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\'?>' . "\n"
             . '<p:viewPr xmlns:p="' . $P . '" lastView="sldView"/>');
-        $zip->addFromString('ppt/commentAuthors.xml',
+        $add('ppt/commentAuthors.xml',
             '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\'?>' . "\n"
             . '<p:cmAuthorLst xmlns:p="' . $P . '"/>');
-        $zip->addFromString('ppt/tableStyles.xml',
+        $add('ppt/tableStyles.xml',
             '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\'?>' . "\n"
             . '<a:tblStyleLst xmlns:a="' . $A . '" def="{5C22544A-7EE6-4342-B048-85BDC9FD1C3A}"/>');
 
         // ── ppt/notesMasters/notesMaster1.xml (+ rels → theme) ───────────────
-        $zip->addFromString('ppt/notesMasters/_rels/notesMaster1.xml.rels',
+        $add('ppt/notesMasters/_rels/notesMaster1.xml.rels',
             '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\'?>' . "\n"
             . '<Relationships xmlns="' . $PKG . '">'
             . '<Relationship Id="rId1" Type="' . $R . '/theme" Target="../theme/theme1.xml"/>'
             . '</Relationships>');
-        $zip->addFromString('ppt/notesMasters/notesMaster1.xml',
+        $add('ppt/notesMasters/notesMaster1.xml',
             '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\'?>' . "\n"
             . '<p:notesMaster xmlns:a="' . $A . '" xmlns:r="' . $R . '" xmlns:p="' . $P . '">'
             . '<p:cSld><p:bg><p:bgRef idx="1001"><a:schemeClr val="bg1"/></p:bgRef></p:bg>'
@@ -675,7 +715,7 @@ function generate_pptx_manual(array $pngs, string $outPath): bool {
             $prRels .= '<Relationship Id="rId' . (7 + $i) . '" Type="' . $R . '/slide" Target="slides/slide' . $i . '.xml"/>';
         }
         $prRels .= '</Relationships>';
-        $zip->addFromString('ppt/_rels/presentation.xml.rels', $prRels);
+        $add('ppt/_rels/presentation.xml.rels', $prRels);
 
         // Minimal default text style (presentation-level) — many SDK paths require this element.
         $defTxt = '<p:defaultTextStyle>'
@@ -691,7 +731,7 @@ function generate_pptx_manual(array $pngs, string $outPath): bool {
         for ($i = 1; $i <= $n; $i++) {
             $sldIds .= '<p:sldId id="' . (255 + $i) . '" r:id="rId' . (7 + $i) . '"/>';
         }
-        $zip->addFromString('ppt/presentation.xml',
+        $add('ppt/presentation.xml',
             '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\'?>' . "\n"
             . '<p:presentation xmlns:a="' . $A . '" xmlns:r="' . $R . '" xmlns:p="' . $P . '">'
             . '<p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rId5"/></p:sldMasterIdLst>'
@@ -703,7 +743,7 @@ function generate_pptx_manual(array $pngs, string $outPath): bool {
             . '</p:presentation>');
 
         // ── ppt/theme/theme1.xml (minimal but required) ──────────────────────
-        $zip->addFromString('ppt/theme/theme1.xml',
+        $add('ppt/theme/theme1.xml',
             '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\'?>' . "\n"
             . '<a:theme xmlns:a="' . $A . '" name="Office Theme">'
             . '<a:themeElements>'
@@ -765,14 +805,14 @@ function generate_pptx_manual(array $pngs, string $outPath): bool {
             . '</a:theme>');
 
         // ── Slide master ─────────────────────────────────────────────────────
-        $zip->addFromString('ppt/slideMasters/_rels/slideMaster1.xml.rels',
+        $add('ppt/slideMasters/_rels/slideMaster1.xml.rels',
             '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\'?>' . "\n"
             . '<Relationships xmlns="' . $PKG . '">'
             . '<Relationship Id="rId1" Type="' . $R . '/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>'
             . '<Relationship Id="rId2" Type="' . $R . '/theme" Target="../theme/theme1.xml"/>'
             . '</Relationships>');
 
-        $zip->addFromString('ppt/slideMasters/slideMaster1.xml',
+        $add('ppt/slideMasters/slideMaster1.xml',
             '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\'?>' . "\n"
             . '<p:sldMaster xmlns:a="' . $A . '" xmlns:r="' . $R . '" xmlns:p="' . $P . '">'
             . '<p:cSld><p:bg><p:bgRef idx="1001"><a:schemeClr val="bg1"/></p:bgRef></p:bg>'
@@ -786,13 +826,13 @@ function generate_pptx_manual(array $pngs, string $outPath): bool {
             . '</p:sldMaster>');
 
         // ── Slide layout (blank) ─────────────────────────────────────────────
-        $zip->addFromString('ppt/slideLayouts/_rels/slideLayout1.xml.rels',
+        $add('ppt/slideLayouts/_rels/slideLayout1.xml.rels',
             '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\'?>' . "\n"
             . '<Relationships xmlns="' . $PKG . '">'
             . '<Relationship Id="rId1" Type="' . $R . '/slideMaster" Target="../slideMasters/slideMaster1.xml"/>'
             . '</Relationships>');
 
-        $zip->addFromString('ppt/slideLayouts/slideLayout1.xml',
+        $add('ppt/slideLayouts/slideLayout1.xml',
             '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\'?>' . "\n"
             . '<p:sldLayout xmlns:a="' . $A . '" xmlns:r="' . $R . '" xmlns:p="' . $P . '" type="blank" preserve="1">'
             . '<p:cSld name="Blank"><p:spTree>'
@@ -811,17 +851,17 @@ function generate_pptx_manual(array $pngs, string $outPath): bool {
             if ($imgBytes === false) {
                 throw new RuntimeException("Cannot read: $png");
             }
-            $zip->addFromString('ppt/media/' . $img, $imgBytes);
+            $add('ppt/media/' . $img, $imgBytes);
 
             // CRITICAL: layout rel is rId1, image rel is rId2 — blip embed must say rId2
-            $zip->addFromString('ppt/slides/_rels/slide' . $sn . '.xml.rels',
+            $add('ppt/slides/_rels/slide' . $sn . '.xml.rels',
                 '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\'?>' . "\n"
                 . '<Relationships xmlns="' . $PKG . '">'
                 . '<Relationship Id="rId1" Type="' . $R . '/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>'
                 . '<Relationship Id="rId2" Type="' . $R . '/image" Target="../media/' . $img . '"/>'
                 . '</Relationships>');
 
-            $zip->addFromString('ppt/slides/slide' . $sn . '.xml',
+            $add('ppt/slides/slide' . $sn . '.xml',
                 '<?xml version=\'1.0\' encoding=\'UTF-8\' standalone=\'yes\'?>' . "\n"
                 . '<p:sld xmlns:a="' . $A . '" xmlns:r="' . $R . '" xmlns:p="' . $P . '">'
                 . '<p:cSld><p:spTree>'
@@ -847,11 +887,25 @@ function generate_pptx_manual(array $pngs, string $outPath): bool {
                 . '</p:sld>');
         }
 
-        $zip->close();
-        return file_exists($outPath);
+        if ($zip->close() === false) {
+            throw new RuntimeException('Cannot finish PPTX ZIP');
+        }
+        $zipClosed = true;
+        // Sanity-check the finished package before reporting success.
+        $check = new ZipArchive();
+        if ($check->open($outPath) !== true || $check->numFiles === 0) {
+            @$check->close();
+            throw new RuntimeException('Generated PPTX is not a valid ZIP package');
+        }
+        @$check->close();
+        return is_file($outPath) && filesize($outPath) > 0;
 
-    } catch (Exception $e) {
+    } catch (Throwable $e) {
         error_log('Manual PPTX error: ' . $e->getMessage());
+        if (empty($zipClosed) && isset($zip)) {
+            try { @$zip->close(); } catch (Throwable $ignored) {}
+        }
+        @unlink($outPath); // never leave a partial package behind
         return false;
     }
 }
@@ -872,6 +926,9 @@ function handle_download(): void {
         http_response_code(404);
         exit('File not found.');
     }
+    // Refresh the session timestamp so cleanup doesn't delete the
+    // results while the user is still downloading them (B5).
+    @touch(dirname($path));
 
     $ext      = $m[2];
     // Use &name= param if provided, otherwise derive from file path
