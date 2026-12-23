@@ -4,13 +4,10 @@
  * Upload a ZIP of numbered PNGs → get PDF + PPTX download
  *
  * Requirements:
- *   - PHP 7.4+
- *   - php-zip extension
- *   - Composer: composer require tecnickcom/tcpdf
- *   - Composer: composer require phpoffice/phppresentation
- *
- * Quick setup:
- *   composer require tecnickcom/tcpdf phpoffice/phppresentation
+ *   - PHP 8.0+
+ *   - php-zip and gd extensions
+ *   - Optional Composer: composer require tecnickcom/tcpdf
+ *     (PDF only; PPTX is always built with the manual OOXML writer)
  */
 
 // ─── Config ──────────────────────────────────────────────────────────────────
@@ -281,7 +278,7 @@ function handle_convert(): void {
         if ($info[0] > MAX_IMAGE_DIMENSION_PX || $info[1] > MAX_IMAGE_DIMENSION_PX
             || $info[0] * $info[1] > MAX_IMAGE_PIXELS) {
             $fail('One of the PNG files is too large to process safely (limit '
-                . MAX_IMAGE_DIMENSION_PX . 'px per side, ' . MAX_IMAGE_PIXELS . ' megapixels).');
+                . MAX_IMAGE_DIMENSION_PX . 'px per side, ' . MAX_IMAGE_PIXELS . ' pixels total).');
         }
     }
 
