@@ -79,7 +79,6 @@ All tunables are at the top of `index.php`:
 
 ```php
 define('UPLOAD_DIR',           __DIR__ . '/tmp/');
-define('OUTPUT_DIR',           __DIR__ . '/tmp/');
 define('MAX_MB',               300);
 define('MAX_ZIP_UNCOMPRESSED_MB', 600);  // total decompressed size of all entries
 define('MAX_ZIP_ENTRIES',       1000);   // files + directories in the ZIP

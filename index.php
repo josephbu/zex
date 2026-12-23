@@ -11,8 +11,7 @@
  */
 
 // ─── Config ──────────────────────────────────────────────────────────────────
-define('UPLOAD_DIR',  __DIR__ . '/tmp/');
-define('OUTPUT_DIR',  __DIR__ . '/tmp/');
+define('UPLOAD_DIR',  __DIR__ . '/tmp/'); // session/output dirs live here (see ensure_tmp_protection)
 define('MAX_MB',              300);
 /** Limits enforced from ZIP metadata before extraction, and from image headers before decoding. */
 define('MAX_ZIP_UNCOMPRESSED_MB', 600);  // total decompressed size of all entries
@@ -38,13 +37,6 @@ define('UI_THEME', 'light-breezy');
 define('COPYRIGHT_HOLDER', 'JB');
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
-function cleanup(string $dir): void {
-    if (!is_dir($dir)) return;
-    foreach (glob($dir . '*') as $f) {
-        if (is_file($f)) unlink($f);
-    }
-}
-
 function natural_sort_pngs(array $files): array {
     // Tiebreak on full path so equal basenames in different folders have a stable order.
     usort($files, fn($a, $b) => strnatcasecmp(basename($a), basename($b)) ?: strcmp($a, $b));
@@ -555,33 +547,6 @@ function generate_pptx(array $pngs, string $outPath): bool {
     // Always use manual OOXML: PhpPresentation (and similar) emit a minimal package that
     // fails in ProPresenter 21 (“SDK error”); manual output matches Office/Keynote shape.
     return generate_pptx_manual($pngs, $outPath);
-}
-
-function use_pptx_library(array $pngs, string $outPath): void {
-    $prs = new \PhpOffice\PhpPresentation\PhpPresentation();
-    $prs->getLayout()->setDocumentLayout(\PhpOffice\PhpPresentation\DocumentLayout::LAYOUT_CUSTOM, true);
-    $prs->getLayout()->setCX(PPTX_W_EMU, \PhpOffice\PhpPresentation\DocumentLayout::UNIT_EMU);
-    $prs->getLayout()->setCY(PPTX_H_EMU, \PhpOffice\PhpPresentation\DocumentLayout::UNIT_EMU);
-
-    $first = true;
-    foreach ($pngs as $png) {
-        if ($first) {
-            $slide = $prs->getActiveSlide();
-            $first = false;
-        } else {
-            $slide = $prs->createSlide();
-        }
-
-        $shape = new \PhpOffice\PhpPresentation\Shape\Drawing\File();
-        $shape->setPath($png);
-        $shape->setWidth(intval(PPTX_W_EMU / 9144));  // convert EMU to points-ish
-        $shape->setHeight(intval(PPTX_H_EMU / 9144));
-        $shape->setOffsetX(0)->setOffsetY(0);
-        $slide->addShape($shape);
-    }
-
-    $writer = \PhpOffice\PhpPresentation\IOFactory::createWriter($prs, 'PowerPoint2007');
-    $writer->save($outPath);
 }
 
 // Manual PPTX builder — Office-like package shape for strict consumers (e.g. ProPresenter 21 / Open XML SDK):
@@ -1722,4 +1687,3 @@ function reset() {
 </body>
 </html>';
 }
-?>
